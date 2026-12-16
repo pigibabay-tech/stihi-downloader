@@ -603,5 +603,23 @@ def main() -> int:
     return 0
 
 
+def pause_before_close() -> None:
+    """В интерактивном окне не закрывать консоль сразу — видно итог."""
+    try:
+        if not sys.stdin.isatty():
+            return
+    except Exception:
+        return
+    try:
+        input("\nНажмите Enter, чтобы закрыть окно...")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    exit_code = 0
+    try:
+        exit_code = main()
+    finally:
+        pause_before_close()
+    sys.exit(exit_code)

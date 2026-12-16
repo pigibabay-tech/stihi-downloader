@@ -53,6 +53,9 @@ LICENSE   лицензия MIT (код; тексты стихов с сайта 
   распознаются по тексту страницы.
 - Прогресс: `[ N/всего] P% [###----]`. Константы — в начале `stihi.py`
   (`DELAY`, `JITTER`, `RETRIES`, `TIMEOUT`, `BLOCK_PAUSE`, `MAX_TITLE_LEN`).
+- В интерактивной консоли после завершения программа ждёт Enter
+  (`pause_before_close`), чтобы окно не закрывалось сразу и был виден итог;
+  при перенаправленном вводе (тесты, скрипты) не ждёт.
 
 ## Сборка exe
 
@@ -64,14 +67,14 @@ pyinstaller --onefile --console --clean --name Stihi_Parser --version-file %CD%\
 ```
 
 Готовый файл — `dist\Stihi_Parser.exe` (~8,6 МБ). Версия ресурса exe —
-в `src\version.txt` (сейчас 1.0.1.0).
+в `src\version.txt` (сейчас 1.0.2.0).
 
 ## Проверка целостности
 
-SHA-256 файла `Stihi_Parser.exe` версии 1.0.1:
+SHA-256 файла `Stihi_Parser.exe` версии 1.0.2:
 
 ```
-84fd3f4bc571af81b3ebb1a755cede0761bd00317622df1c75e2ed9b8e2e8a9a
+bdc3071bcda56dc5344ce09520d12f4283977c440d4708615f0fdde172bb8859
 ```
 
 Проверить в PowerShell:

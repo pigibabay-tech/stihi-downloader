@@ -12,5 +12,3 @@ if errorlevel 1 (
 )
 
 python "%~dp0stihi.py"
-echo.
-pause
