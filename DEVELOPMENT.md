@@ -9,6 +9,7 @@
 src/      исходники: stihi.py и запускающий Скачать стихи.cmd
 dist/     собранные файлы (в git не попадают, публикуются в Releases)
 build/    промежуточные файлы PyInstaller (в git не попадает)
+LICENSE   лицензия MIT (код; тексты стихов с сайта не покрывает)
 ```
 
 Скачанные стихи и `.part`-файлы в git не попадают: правило `poems*/` в
@@ -64,6 +65,23 @@ pyinstaller --onefile --console --clean --name Stihi_Parser --version-file %CD%\
 
 Готовый файл — `dist\Stihi_Parser.exe` (~8,6 МБ). Версия ресурса exe —
 в `src\version.txt` (сейчас 1.0.1.0).
+
+## Проверка целостности
+
+SHA-256 файла `Stihi_Parser.exe` версии 1.0.1:
+
+```
+84fd3f4bc571af81b3ebb1a755cede0761bd00317622df1c75e2ed9b8e2e8a9a
+```
+
+Проверить в PowerShell:
+
+```powershell
+Get-FileHash dist\Stihi_Parser.exe -Algorithm SHA256
+```
+
+Сборка сделана PyInstaller в режиме `--onefile --console` из `src\stihi.py`;
+сторонних библиотек в коде нет.
 
 ## Проверки
 
