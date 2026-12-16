@@ -1,0 +1,29 @@
+# собранные файлы — публикуются в GitHub Releases, а не в истории git
+dist/
+
+# зависимости
+node_modules/
+
+# редакторы и IDE
+.vscode/
+.idea/
+*.swp
+
+# локальные заметки для агента — не публикуем
+AGENTS.md
+
+# служебный мусор Windows
+Thumbs.db
+desktop.ini
+*.log
+
+# личные скачанные стихи — в репозиторий и релизы не попадают
+poems*/
+*.part
+
+# кэш Python
+__pycache__/
+*.pyc
+
+# промежуточные файлы сборки PyInstaller
+build/
