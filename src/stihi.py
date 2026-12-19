@@ -103,9 +103,24 @@ def _kill_process(proc: subprocess.Popen) -> None:
         pass
 
 
+def _remove_temp_file(path: str) -> None:
+    """Удаляет временный файл; после убитого curl Windows отпускает его не сразу."""
+    for attempt in range(5):
+        try:
+            os.remove(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt == 4:
+                return
+            time.sleep(0.05)
+
+
 def _fetch_curl(url: str, stop_event=None) -> bytes:
     fd, tmp = tempfile.mkstemp(suffix=".html")
     os.close(fd)
+    proc: subprocess.Popen | None = None
     try:
         cmd = [
             "curl", "-sS", "-L", "--compressed",
@@ -129,10 +144,8 @@ def _fetch_curl(url: str, stop_event=None) -> bytes:
         deadline = time.monotonic() + TIMEOUT + 15
         while proc.poll() is None:
             if _stop_requested(stop_event):
-                _kill_process(proc)
                 raise Cancelled()
             if time.monotonic() > deadline:
-                _kill_process(proc)
                 raise RuntimeError("ошибка сети: превышено время ожидания")
             time.sleep(0.05)
         stdout, stderr = proc.communicate()
@@ -148,10 +161,10 @@ def _fetch_curl(url: str, stop_event=None) -> bytes:
         with open(tmp, "rb") as fh:
             return fh.read()
     finally:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        # Сюда попадаем и при отмене, и при Ctrl+C — дочерний curl не оставляем.
+        if proc is not None and proc.poll() is None:
+            _kill_process(proc)
+        _remove_temp_file(tmp)
 
 
 def _fetch_urllib(url: str, stop_event=None) -> bytes:
@@ -280,14 +293,34 @@ CAPTCHA_MARKERS = (
     "слишком много запросов",
 )
 
+# Фразы блок-страницы, которые не должны попасть в файл как «стих», даже если
+# сайт завернул сообщение в div.text. Голое слово «captcha» здесь не ищем,
+# чтобы не принять за блокировку настоящий стих о капче.
+BLOCK_TEXT_MARKERS = (
+    "подтвердите, что вы не робот",
+    "проверка, что вы не робот",
+    "доступ ограничен",
+    "слишком много запросов",
+    "введите код с картинки",
+)
+
+BLOCKED_MESSAGE_TEXT = (
+    "сайт показал проверку или ограничил доступ — подождите и запустите снова"
+)
+
 
 def check_not_blocked_page(html: str) -> None:
     """Если вместо страницы показана проверка/ограничение — понятная ошибка."""
     low = html.lower()
     if any(marker in low for marker in CAPTCHA_MARKERS):
-        raise SiteBlockedError(
-            "сайт показал проверку или ограничил доступ — подождите и запустите снова"
-        )
+        raise SiteBlockedError(BLOCKED_MESSAGE_TEXT)
+
+
+def check_not_blocked_text(title: str, text: str) -> None:
+    """Проверяет сам заголовок и текст стиха на фразы блок-страницы."""
+    combined = f"{title}\n{text}".lower()
+    if any(marker in combined for marker in BLOCK_TEXT_MARKERS):
+        raise SiteBlockedError(BLOCKED_MESSAGE_TEXT)
 
 
 # --------------------------------------------------------------------------
@@ -594,6 +627,8 @@ class DownloadSummary:
     existing_before: int = 0
     errors: list[tuple[str, str, str]] = field(default_factory=list)
     message: str = ""
+    errors_file: Path | None = None  # куда записан автосписок нескачанных
+    auto_save_failed: bool = False  # не удалось записать автосписок
 
 
 BLOCKED_MESSAGE = (
@@ -610,6 +645,58 @@ CANCELLED_MESSAGE = (
     "Загрузка остановлена. Уже скачанное осталось на месте; при следующем "
     "запуске недостающее докачается."
 )
+
+
+@dataclass
+class ResultView:
+    """Готовый текст итога для окна (без привязки к Tk — удобно тестировать)."""
+
+    status_text: str
+    status_kind: str  # normal | ok | error
+    log_lines: list[str] = field(default_factory=list)
+
+
+def describe_summary(summary: DownloadSummary) -> ResultView:
+    saved_skipped = (
+        f"сохранено {summary.saved}, уже было {summary.skipped}, "
+        f"ошибок {len(summary.errors)}"
+    )
+    file_lines: list[str] = []
+    if summary.errors_file is not None:
+        file_lines.append(f"Список нескачанных сохранён: {summary.errors_file}")
+    if summary.auto_save_failed:
+        file_lines.append("Не удалось сохранить список нескачанных рядом с папкой.")
+
+    if summary.status == "empty":
+        return ResultView(summary.message, "error", [summary.message])
+    if summary.status == "cancelled":
+        return ResultView(
+            "Загрузка остановлена.",
+            "normal",
+            ["", summary.message, *file_lines],
+        )
+    if summary.status in ("blocked", "network"):
+        return ResultView(
+            summary.message,
+            "error",
+            [
+                "",
+                f"Остановлено: {saved_skipped}.",
+                summary.message,
+                *file_lines,
+            ],
+        )
+    if summary.status == "errors":
+        return ResultView(
+            f"Готово с ошибками: {saved_skipped}.",
+            "error",
+            ["", f"Готово: {saved_skipped}.", summary.message, *file_lines],
+        )
+    return ResultView(
+        f"Готово: {saved_skipped}.",
+        "ok",
+        ["", f"Готово: {saved_skipped}."],
+    )
 
 
 def safe_folder_name(nick: str) -> str:
@@ -708,6 +795,7 @@ def download_poems(
                 if not text.strip():
                     check_not_blocked_page(html)
                     raise RuntimeError("не найден текст стихотворения")
+                check_not_blocked_text(title or clean_title(list_title), text)
                 save_poem(folder, pid, title, text, url)
                 existing.add(pid)
                 summary.saved += 1
@@ -740,6 +828,30 @@ def download_poems(
     elif status == "done":
         summary.message = "Готово."
     summary.status = status
+
+    # Автосписок нескачанных — здесь, а не в окне: работает и в консоли,
+    # и при закрытии окна, и покрывается автотестами.
+    error_map = {url: err for _label, url, err in summary.errors}
+    missing: list[tuple[str, str, str]] = []
+    if status in ("blocked", "network") or (
+        status == "cancelled" and summary.errors
+    ):
+        for href, list_title in poems:
+            pid = make_poem_id(href)
+            if pid in existing:
+                continue
+            url = BASE_URL + href
+            label = clean_title(list_title) or date_from_pid(pid)
+            missing.append((label, url, error_map.get(url, "загрузка остановлена")))
+    elif status == "errors":
+        missing = list(summary.errors)
+
+    if status == "done" and not summary.errors:
+        save_errors_list(folder, summary.author, [])
+    elif missing:
+        saved_to = save_errors_list(folder, summary.author, missing)
+        summary.errors_file = saved_to
+        summary.auto_save_failed = saved_to is None
     return summary
 
 
@@ -810,6 +922,10 @@ def console_main() -> int:
     print()
     if summary.status == "cancelled":
         print(summary.message)
+        if summary.errors_file is not None:
+            print(f"Список нескачанных сохранён: {summary.errors_file}")
+        if summary.auto_save_failed:
+            print("Не удалось сохранить список нескачанных рядом с папкой.")
         return 130
     if summary.status in ("done", "errors"):
         print(
@@ -825,6 +941,10 @@ def console_main() -> int:
         print("Не скачались:")
         for label, url, err in summary.errors:
             print(f"  {label} — {url} — {err}")
+    if summary.errors_file is not None:
+        print(f"Список нескачанных сохранён: {summary.errors_file}")
+    if summary.auto_save_failed:
+        print("Не удалось сохранить список нескачанных рядом с папкой.")
     if summary.status == "done":
         return 0
     if summary.status == "errors":
@@ -889,9 +1009,19 @@ def format_errors_text(
 
 
 def write_errors_file(path: Path, text: str) -> None:
+    """Атомарная запись: сначала .part, затем os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="") as fh:
-        fh.write(text)
+    part = path.with_name(path.name + ".part")
+    try:
+        with open(part, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        os.replace(part, path)
+    finally:
+        if part.exists():
+            try:
+                part.unlink()
+            except OSError:
+                pass
 
 
 def save_errors_list(
@@ -1027,11 +1157,16 @@ class StihiApp:
             form, text="Выбрать...", command=self.choose_folder
         )
         self.choose_btn.grid(row=1, column=2, sticky="e", padx=(8, 0), pady=4)
+        self.reset_folder_btn = ttk.Button(
+            form, text="Рядом с программой", command=self.reset_folder
+        )
+        self.reset_folder_btn.grid(row=1, column=3, sticky="e", padx=(8, 0), pady=4)
         ttk.Label(
             form,
-            text="Стихи лягут в подпапку «poems <ник>» внутри выбранной папки.",
+            text="По умолчанию — рядом с программой; стихи лягут в подпапку "
+            "«poems <ник>» внутри выбранной папки.",
             style="Hint.TLabel",
-        ).grid(row=2, column=1, columnspan=2, sticky="w")
+        ).grid(row=2, column=1, columnspan=3, sticky="w")
 
         actions = ttk.Frame(outer)
         actions.grid(row=3, column=0, sticky="ew", pady=(12, 6))
@@ -1137,6 +1272,7 @@ class StihiApp:
     def _enable_controls(self) -> None:
         self.nick_entry.configure(state="normal")
         self.choose_btn.configure(state="normal")
+        self.reset_folder_btn.configure(state="normal")
         self.action_btn.configure(text="Скачать", state="normal")
 
     def _on_return(self, _event=None):
@@ -1158,6 +1294,14 @@ class StihiApp:
         if not chosen:
             return
         self.base_dir = Path(chosen)
+        self.folder_var.set(str(self.base_dir))
+        self._save_settings()
+
+    def reset_folder(self) -> None:
+        """Возвращает папку сохранения к папке, где лежит программа."""
+        if self.running:
+            return
+        self.base_dir = script_dir()
         self.folder_var.set(str(self.base_dir))
         self._save_settings()
 
@@ -1229,6 +1373,7 @@ class StihiApp:
         self.open_btn.configure(state="disabled")
         self.nick_entry.configure(state="disabled")
         self.choose_btn.configure(state="disabled")
+        self.reset_folder_btn.configure(state="disabled")
         self.action_btn.configure(text="Остановить", state="normal")
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
@@ -1366,59 +1511,10 @@ class StihiApp:
             mode="determinate", maximum=max(1, self.total), value=self.progress_value
         )
 
-        errors_file = None
-        if summary.folder is not None and summary.status != "empty":
-            if summary.errors:
-                errors_file = save_errors_list(
-                    summary.folder, summary.author, summary.errors
-                )
-            elif summary.status == "done":
-                save_errors_list(summary.folder, summary.author, [])
-
-        if summary.status == "empty":
-            self._set_status(summary.message, "error")
-            self._append_log(summary.message)
-        elif summary.status == "cancelled":
-            self._append_log("")
-            self._append_log(summary.message)
-            if errors_file is not None:
-                self._append_log(f"Список нескачанных сохранён: {errors_file}")
-            self._set_status("Загрузка остановлена.")
-        elif summary.status in ("blocked", "network"):
-            self._append_log("")
-            self._append_log(
-                f"Остановлено: сохранено {summary.saved}, уже было "
-                f"{summary.skipped}, ошибок {len(summary.errors)}."
-            )
-            self._append_log(summary.message)
-            if errors_file is not None:
-                self._append_log(f"Список нескачанных сохранён: {errors_file}")
-            self._set_status(summary.message, "error")
-        elif summary.status == "errors":
-            self._append_log("")
-            self._append_log(
-                f"Готово: сохранено {summary.saved}, уже было "
-                f"{summary.skipped}, ошибок {len(summary.errors)}."
-            )
-            self._append_log(summary.message)
-            if errors_file is not None:
-                self._append_log(f"Список нескачанных сохранён: {errors_file}")
-            self._set_status(
-                f"Готово с ошибками: сохранено {summary.saved}, уже было "
-                f"{summary.skipped}, ошибок {len(summary.errors)}.",
-                "error",
-            )
-        else:
-            self._append_log("")
-            self._append_log(
-                f"Готово: сохранено {summary.saved}, уже было "
-                f"{summary.skipped}, ошибок 0."
-            )
-            self._set_status(
-                f"Готово: сохранено {summary.saved}, уже было "
-                f"{summary.skipped}, ошибок 0.",
-                "ok",
-            )
+        view = describe_summary(summary)
+        for line in view.log_lines:
+            self._append_log(line)
+        self._set_status(view.status_text, view.status_kind)
         self._refresh_open_button()
         self._refresh_errors_button()
 
@@ -1498,6 +1594,7 @@ class StihiApp:
         self.action_btn.configure(state="disabled")
         self.nick_entry.configure(state="disabled")
         self.choose_btn.configure(state="disabled")
+        self.reset_folder_btn.configure(state="disabled")
         self._set_status("Останавливаю загрузку и закрываю...")
         self._save_settings()
         self.close_deadline = time.monotonic() + 3.0
@@ -1533,16 +1630,55 @@ def _enable_dpi_awareness() -> None:
             pass
 
 
+def _out(text: str = "") -> None:
+    if sys.stdout is not None:
+        print(text)
+
+
+def _info(text: str) -> None:
+    """Показать текст: в консоли печатью, в windowed-exe — окном сообщения."""
+    if sys.stdout is not None:
+        print(text)
+        return
+    if tk is not None and messagebox is not None:
+        try:
+            box_root = tk.Tk()
+            box_root.withdraw()
+            try:
+                messagebox.showinfo("Stihi Parser", text, parent=box_root)
+            finally:
+                box_root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def console_entry() -> int:
+    """Консольный запуск с паузой в конце (как в старом консольном режиме)."""
+    code = 0
+    try:
+        code = console_main()
+    finally:
+        pause_before_close()
+    return code
+
+
+def _console_fallback(reason: str) -> int:
+    _out(reason)
+    if sys.stdin is None:
+        return 1
+    return console_entry()
+
+
 def run_gui() -> int:
     if tk is None:
-        _out("Tkinter не найден — запускаю консольный режим.")
-        return console_main()
+        return _console_fallback("Tkinter не найден — запускаю консольный режим.")
     _enable_dpi_awareness()
     try:
         root = tk.Tk()
     except Exception as exc:  # noqa: BLE001
-        _out(f"Не удалось открыть окно: {exc}. Запускаю консольный режим.")
-        return console_main()
+        return _console_fallback(
+            f"Не удалось открыть окно: {exc}. Запускаю консольный режим."
+        )
     StihiApp(root)
     try:
         root.mainloop()
@@ -1554,48 +1690,45 @@ def run_gui() -> int:
     return 0
 
 
-def _out(text: str = "") -> None:
-    if sys.stdout is not None:
-        print(text)
-
-
 HELP_TEXT = (
     "Stihi Parser — скачивание стихов со Стихи.ру\n"
     "\n"
     "Запуск без ключей открывает окно программы.\n"
     "  --console   консольный режим (для скриптов и проверок)\n"
     "  --version   показать версию\n"
-    "  --help      эта справка"
+    "  --help      эта справка\n"
+    "\n"
+    "В собранном exe окно всегда оконное, а ключи --console/--version/--help\n"
+    "предназначены для запуска из исходников: python src\\stihi.py --console"
+)
+
+CONSOLE_UNAVAILABLE_TEXT = (
+    "В собранном exe программа работает в оконном режиме.\n"
+    "Для консольного режима запустите из исходников:\n"
+    "python src\\stihi.py --console"
 )
 
 
 def main(argv=None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if any(a in ("-h", "--help") for a in args):
-        _out(HELP_TEXT)
+        _info(HELP_TEXT)
         return 0
     if any(a in ("-V", "--version") for a in args):
-        _out(f"Stihi Parser {APP_VERSION}")
+        _info(f"Stihi Parser {APP_VERSION}")
         return 0
     if any(a in ("--console", "--cli") for a in args):
-        return console_main()
+        if sys.stdin is None:
+            _info(CONSOLE_UNAVAILABLE_TEXT)
+            return 0
+        return console_entry()
     if args:
-        _out(f"Неизвестный аргумент: {args[0]}. Запустите с --help.")
+        _info(f"Неизвестный аргумент: {args[0]}. Запустите с --help.")
         return 2
     if tk is None:
-        _out("Tkinter не найден — запускаю консольный режим.")
-        return console_main()
+        return _console_fallback("Tkinter не найден — запускаю консольный режим.")
     return run_gui()
 
 
 if __name__ == "__main__":
-    cli_args = sys.argv[1:]
-    if any(a in ("--console", "--cli") for a in cli_args):
-        code = 0
-        try:
-            code = main(cli_args)
-        finally:
-            pause_before_close()
-    else:
-        code = main(cli_args)
-    sys.exit(code)
+    sys.exit(main(sys.argv[1:]))

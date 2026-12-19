@@ -8,6 +8,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import os
 import sys
 import tempfile
 import threading
@@ -304,6 +307,167 @@ class TestDownload(NoWaitCase):
         self.assertEqual(len(summary.errors), 1)
         # Профиль + первая попытка стиха; к остальным стихам не ходим.
         self.assertEqual(len(site.calls), 2)
+        self.assertFalse((self.base / "poems nickname").exists())
+        # Автосписок: первая ошибка и оставшиеся необработанные стихи.
+        self.assertIsNotNone(summary.errors_file)
+        text = summary.errors_file.read_text(encoding="utf-8")
+        self.assertIn("сайт показал проверку", text)
+        self.assertEqual(text.count("загрузка остановлена"), 2)
+
+    def test_captcha_inside_text_block_stops_and_is_not_saved(self):
+        captcha_with_text = (
+            "<html><body><h1>Проверка</h1>"
+            '<div class="text">Подтвердите, что вы не робот</div></body></html>'
+        )
+        site = Site(
+            profile_page("Автор", LINKS),
+            {
+                "/2026/01/15/111": captcha_with_text,
+                "/2026/01/15/222": poem_page("Второй стих", ["Три"]),
+                "/2026/01/15/333": poem_page("Третий стих", ["Четыре"]),
+            },
+        )
+        summary = self.run_download(site, "nickname")
+        self.assertEqual(summary.status, "blocked")
+        self.assertEqual(summary.saved, 0)
+        self.assertEqual(len(site.calls), 2)
+        folder = self.base / "poems nickname"
+        self.assertFalse(folder.exists())
+        self.assertEqual(len(summary.errors), 1)
+
+    def test_poem_mentioning_captcha_is_saved(self):
+        site = Site(
+            profile_page("Автор", [LINKS[0]]),
+            {
+                "/2026/01/15/111": poem_page(
+                    "Капча", ["Я смотрю на captcha в окне", "И улыбаюсь весне"]
+                )
+            },
+        )
+        summary = self.run_download(site, "nickname")
+        self.assertEqual(summary.status, "done")
+        self.assertEqual(summary.saved, 1)
+        folder = self.base / "poems nickname"
+        saved = list(folder.glob("*.txt"))
+        self.assertEqual(len(saved), 1)
+        self.assertIn("captcha", saved[0].read_text(encoding="utf-8"))
+
+    def test_auto_errors_file_created_and_removed_after_success(self):
+        site = Site(
+            profile_page("Автор", LINKS),
+            {
+                "/2026/01/15/111": poem_page("Первый стих", ["Раз"]),
+                "/2026/01/15/222": "<html><body><h1>Пусто</h1></body></html>",
+                "/2026/01/15/333": poem_page("Третий стих", ["Три"]),
+            },
+        )
+        summary = self.run_download(site, "nickname")
+        self.assertEqual(summary.status, "errors")
+        self.assertIsNotNone(summary.errors_file)
+        self.assertFalse(summary.auto_save_failed)
+        self.assertEqual(
+            summary.errors_file,
+            self.base / "poems nickname — не скачанные.txt",
+        )
+        text = summary.errors_file.read_text(encoding="utf-8")
+        self.assertIn("Второй стих", text)
+        self.assertNotIn("Первый стих", text)
+        # Докачка: недостающий стих скачался — старый файл ошибок убран.
+        site.poems["/2026/01/15/222"] = poem_page("Второй стих", ["Два"])
+        again = self.run_download(site, "nickname")
+        self.assertEqual(again.status, "done")
+        self.assertEqual(again.saved, 1)
+        self.assertEqual(again.skipped, 2)
+        self.assertIsNone(again.errors_file)
+        self.assertFalse(summary.errors_file.exists())
+
+    def test_clean_cancel_keeps_old_errors_file_then_done_removes_it(self):
+        old_errors = [("Старый стих", "https://stihi.ru/2026/01/15/999", "обрыв")]
+        old_file = stihi.save_errors_list(self.base / "poems nickname", "Автор", old_errors)
+        self.assertTrue(old_file.is_file())
+        stop = threading.Event()
+        site = Site(
+            profile_page("Автор", LINKS),
+            {
+                "/2026/01/15/111": poem_page("Первый стих", ["Раз"]),
+                "/2026/01/15/222": poem_page("Второй стих", ["Два"]),
+                "/2026/01/15/333": poem_page("Третий стих", ["Три"]),
+            },
+        )
+
+        def on_event(event: str, payload: dict) -> None:
+            self.on_event(event, payload)
+            if event == "poem" and payload["status"] == "saved":
+                stop.set()
+
+        cancelled = stihi.download_poems(
+            "nickname",
+            self.base,
+            fetch_once=site.fetch_once,
+            stop_event=stop,
+            on_event=on_event,
+        )
+        self.assertEqual(cancelled.status, "cancelled")
+        self.assertEqual(cancelled.errors, [])
+        self.assertIsNone(cancelled.errors_file)
+        # Старый список ошибок не тронут, пока загрузка не завершилась успешно.
+        self.assertTrue(old_file.exists())
+        self.assertIn("Старый стих", old_file.read_text(encoding="utf-8"))
+
+        done = self.run_download(site, "nickname")
+        self.assertEqual(done.status, "done")
+        self.assertFalse(old_file.exists())
+
+    def test_cancelled_with_error_writes_list_of_remaining(self):
+        stop = threading.Event()
+        site = Site(
+            profile_page("Автор", LINKS),
+            {
+                "/2026/01/15/111": "<html><body><h1>Пусто</h1></body></html>",
+                "/2026/01/15/222": poem_page("Второй стих", ["Два"]),
+                "/2026/01/15/333": poem_page("Третий стих", ["Три"]),
+            },
+        )
+
+        def on_event(event: str, payload: dict) -> None:
+            self.on_event(event, payload)
+            if event == "poem" and payload["status"] == "error":
+                stop.set()
+
+        summary = stihi.download_poems(
+            "nickname",
+            self.base,
+            fetch_once=site.fetch_once,
+            stop_event=stop,
+            on_event=on_event,
+        )
+        self.assertEqual(summary.status, "cancelled")
+        self.assertEqual(len(summary.errors), 1)
+        self.assertIsNotNone(summary.errors_file)
+        text = summary.errors_file.read_text(encoding="utf-8")
+        self.assertIn("не найден текст", text)
+        self.assertEqual(text.count("загрузка остановлена"), 2)
+        self.assertEqual(len(site.calls), 2)
+
+    def test_cancel_during_profile_fetch_raises_without_creating_files(self):
+        stop = threading.Event()
+        calls: list[str] = []
+
+        def transport(url: str) -> bytes:
+            calls.append(url)
+            stop.set()
+            return profile_page("Автор", LINKS).encode("windows-1251")
+
+        with self.assertRaises(stihi.Cancelled):
+            stihi.download_poems(
+                "nickname",
+                self.base,
+                fetch_once=transport,
+                stop_event=stop,
+                on_event=self.on_event,
+            )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(list(self.base.iterdir()), [])
 
     def test_http_429_stops_after_retries(self):
         site = Site(
@@ -447,6 +611,33 @@ class TestFetcher(unittest.TestCase):
             fetcher.fetch(stihi.BASE_URL + "/2026/01/15/1")
         self.assertEqual(len(calls), 1)
 
+    def test_fetch_curl_kills_child_and_removes_temp_on_ctrl_c(self):
+        class FakeProc:
+            def __init__(self):
+                self.killed = False
+                self.returncode = 0
+
+            def poll(self):
+                return None
+
+            def kill(self):
+                self.killed = True
+
+            def communicate(self, timeout=None):
+                return ("", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fd, tmp_path = tempfile.mkstemp(dir=tmp, suffix=".html")
+            fake = FakeProc()
+            with mock.patch.object(stihi, "_cookie_file", str(Path(tmp) / "cookies.txt")), \
+                 mock.patch.object(stihi.tempfile, "mkstemp", return_value=(fd, tmp_path)), \
+                 mock.patch.object(stihi.subprocess, "Popen", return_value=fake), \
+                 mock.patch.object(stihi.time, "sleep", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    stihi._fetch_curl(stihi.BASE_URL + "/2026/01/15/1")
+            self.assertTrue(fake.killed)
+            self.assertFalse(Path(tmp_path).exists())
+
     def test_non_block_http_error_retries_then_raises(self):
         sleep_patcher = mock.patch.object(stihi.Fetcher, "sleep", return_value=None)
         sleep_patcher.start()
@@ -500,6 +691,146 @@ class TestHelpers(unittest.TestCase):
             self.assertEqual(stihi.load_settings(path), {})
             path.write_text("[1, 2]", encoding="utf-8")
             self.assertEqual(stihi.load_settings(path), {})
+
+
+class TestHelpersMore(unittest.TestCase):
+    def test_errors_file_write_is_atomic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "poems nickname — не скачанные.txt"
+            stihi.write_errors_file(target, "старый")
+            with mock.patch.object(
+                stihi.os, "replace", side_effect=OSError("нет места")
+            ):
+                with self.assertRaises(OSError):
+                    stihi.write_errors_file(target, "новый")
+            self.assertEqual(target.read_text(encoding="utf-8"), "старый")
+            self.assertEqual(list(Path(tmp).glob("*.part")), [])
+            stihi.write_errors_file(target, "новый")
+            self.assertEqual(target.read_text(encoding="utf-8"), "новый")
+            self.assertEqual(list(Path(tmp).glob("*.part")), [])
+
+    def test_describe_summary_done(self):
+        summary = stihi.DownloadSummary(
+            status="done", saved=2, skipped=1, total=3, message="Готово."
+        )
+        view = stihi.describe_summary(summary)
+        self.assertEqual(view.status_kind, "ok")
+        self.assertEqual(
+            view.status_text, "Готово: сохранено 2, уже было 1, ошибок 0."
+        )
+        self.assertEqual(view.log_lines[-1], view.status_text)
+
+    def test_describe_summary_errors_reports_file_and_failure(self):
+        err_file = Path("C:/base/poems nickname — не скачанные.txt")
+        summary = stihi.DownloadSummary(
+            status="errors",
+            saved=1,
+            skipped=1,
+            errors=[("Стих", "https://stihi.ru/2026/01/15/222", "обрыв")],
+            message="Часть стихов не скачалась.",
+            errors_file=err_file,
+            auto_save_failed=True,
+        )
+        view = stihi.describe_summary(summary)
+        self.assertEqual(view.status_kind, "error")
+        self.assertIn("Готово с ошибками", view.status_text)
+        log = "\n".join(view.log_lines)
+        self.assertIn("Часть стихов не скачалась.", log)
+        self.assertIn(str(err_file), log)
+        self.assertIn("Не удалось сохранить список нескачанных", log)
+
+    def test_describe_summary_blocked_and_network(self):
+        for status, message in (
+            ("blocked", stihi.BLOCKED_MESSAGE),
+            ("network", stihi.NETWORK_MESSAGE),
+        ):
+            with self.subTest(status=status):
+                summary = stihi.DownloadSummary(
+                    status=status,
+                    errors=[("Стих", "https://stihi.ru/2026/01/15/111", "ошибка")],
+                    message=message,
+                    auto_save_failed=True,
+                )
+                view = stihi.describe_summary(summary)
+                self.assertEqual(view.status_kind, "error")
+                self.assertEqual(view.status_text, message)
+                log = "\n".join(view.log_lines)
+                self.assertIn("Остановлено:", log)
+                self.assertIn(message, log)
+                self.assertIn("Не удалось сохранить список нескачанных", log)
+
+    def test_describe_summary_cancelled_and_empty(self):
+        summary = stihi.DownloadSummary(
+            status="cancelled", message=stihi.CANCELLED_MESSAGE
+        )
+        view = stihi.describe_summary(summary)
+        self.assertEqual(view.status_kind, "normal")
+        self.assertEqual(view.status_text, "Загрузка остановлена.")
+        self.assertIn(stihi.CANCELLED_MESSAGE, view.log_lines)
+
+        empty = stihi.DownloadSummary(status="empty", message="Ничего нет.")
+        view_empty = stihi.describe_summary(empty)
+        self.assertEqual(view_empty.status_kind, "error")
+        self.assertEqual(view_empty.log_lines, ["Ничего нет."])
+
+
+class TestMain(unittest.TestCase):
+    def test_version_and_help(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(stihi.main(["--version"]), 0)
+        self.assertIn("1.1.0", buf.getvalue())
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(stihi.main(["--help"]), 0)
+        self.assertIn("--console", buf.getvalue())
+        self.assertIn("Stihi Parser", buf.getvalue())
+
+    def test_unknown_argument(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(stihi.main(["--bogus"]), 2)
+        self.assertIn("Неизвестный", buf.getvalue())
+
+    def test_console_flag_uses_console_entry(self):
+        with mock.patch.object(stihi, "console_entry", return_value=7) as entry:
+            self.assertEqual(stihi.main(["--console"]), 7)
+        entry.assert_called_once_with()
+
+    def test_default_uses_gui(self):
+        with mock.patch.object(stihi, "run_gui", return_value=5) as gui:
+            self.assertEqual(stihi.main([]), 5)
+        gui.assert_called_once_with()
+
+    def test_windowed_exe_console_without_stdin_shows_message(self):
+        with mock.patch.object(stihi.sys, "stdin", None), \
+             mock.patch.object(stihi, "_info") as info, \
+             mock.patch.object(stihi, "console_entry") as entry:
+            self.assertEqual(stihi.main(["--console"]), 0)
+        info.assert_called_once_with(stihi.CONSOLE_UNAVAILABLE_TEXT)
+        entry.assert_not_called()
+
+    def test_fallback_without_tk_uses_console_entry(self):
+        with mock.patch.object(stihi, "tk", None), \
+             mock.patch.object(stihi, "_out"), \
+             mock.patch.object(stihi, "console_entry", return_value=3) as entry:
+            self.assertEqual(stihi.main([]), 3)
+        entry.assert_called_once_with()
+
+    def test_fallback_without_tk_and_stdin_returns_error(self):
+        with mock.patch.object(stihi, "tk", None), \
+             mock.patch.object(stihi, "_out"), \
+             mock.patch.object(stihi.sys, "stdin", None), \
+             mock.patch.object(stihi, "console_entry") as entry:
+            self.assertEqual(stihi.main([]), 1)
+        entry.assert_not_called()
+
+    def test_console_entry_pauses_at_end(self):
+        with mock.patch.object(stihi, "console_main", return_value=4), \
+             mock.patch.object(stihi, "pause_before_close") as pause:
+            self.assertEqual(stihi.console_entry(), 4)
+        pause.assert_called_once_with()
 
 
 if __name__ == "__main__":
