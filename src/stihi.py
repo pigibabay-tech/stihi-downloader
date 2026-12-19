@@ -312,15 +312,24 @@ BLOCKED_MESSAGE_TEXT = (
 
 
 class _OutsideTextExtractor(HTMLParser):
-    """HTML страницы без содержимого блоков div.text (там текст стиха)."""
+    """HTML страницы без содержимого div.text и без текста заголовков h1/title.
+
+    Текст стиха лежит в div.text, а название — в h1; их содержимое проверяется
+    отдельно (`check_not_blocked_text`), чтобы стих с названием «Captcha» не
+    принимался за блок-страницу. Теги/атрибуты, формы и скрипты вне стиха
+    остаются — по ним ловятся страницы проверки.
+    """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
         self.depth = 0
+        self.skip_data = 0
         self.parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs) -> None:
         raw = self.get_starttag_text() or ""
+        if tag in ("h1", "title"):
+            self.skip_data += 1
         if tag == "div":
             if self.depth > 0:
                 self.depth += 1
@@ -337,23 +346,26 @@ class _OutsideTextExtractor(HTMLParser):
             self.parts.append(self.get_starttag_text() or f"<{tag}/>")
 
     def handle_endtag(self, tag: str) -> None:
+        if tag in ("h1", "title") and self.skip_data > 0:
+            self.skip_data -= 1
         if tag == "div" and self.depth > 0:
             self.depth -= 1
             return
         if self.depth == 0:
             self.parts.append(f"</{tag}>")
 
+    def _collect(self, text: str) -> None:
+        if self.depth == 0 and self.skip_data == 0:
+            self.parts.append(text)
+
     def handle_data(self, data: str) -> None:
-        if self.depth == 0:
-            self.parts.append(data)
+        self._collect(data)
 
     def handle_entityref(self, name: str) -> None:
-        if self.depth == 0:
-            self.parts.append(f"&{name};")
+        self._collect(f"&{name};")
 
     def handle_charref(self, name: str) -> None:
-        if self.depth == 0:
-            self.parts.append(f"&#{name};")
+        self._collect(f"&#{name};")
 
 
 def html_outside_text(html: str) -> str:
@@ -494,16 +506,42 @@ class PoemParser(HTMLParser):
 # --------------------------------------------------------------------------
 
 def parse_author_input(value: str) -> str:
-    """Возвращает ник автора из ника или ссылки на профиль."""
-    value = value.strip()
-    if not value:
+    """Возвращает ник автора из ника или ссылки на профиль Стихи.ру."""
+    raw = value.strip()
+    if not raw:
         return ""
-    match = re.search(r"/avtor/([^/?#&]+)", value)
-    if match:
-        return urllib.parse.unquote(match.group(1)).strip()
-    if "://" in value or "stihi.ru" in value.lower():
+    # Ссылка только на Стихи.ру (или относительный путь /avtor/<ник>);
+    # чужие сайты с тем же путём не принимаем.
+    is_link = (
+        "://" in raw
+        or raw.startswith("//")
+        or re.match(r"^(?:www\.)?stihi\.ru(?:[/:?#]|$)", raw, re.I) is not None
+        or re.match(r"^[^/\s]+\.[^/\s]+/", raw) is not None
+    )
+    if is_link:
+        if "://" in raw:
+            candidate = raw
+        elif raw.startswith("//"):
+            candidate = "https:" + raw
+        else:
+            candidate = "https://" + raw
+        parsed = urllib.parse.urlsplit(candidate)
+        host = (parsed.hostname or "").lower()
+        if host not in ("stihi.ru", "www.stihi.ru"):
+            return ""
+        match = re.search(r"/avtor/([^/?#&]+)", parsed.path)
+        if match:
+            return urllib.parse.unquote(match.group(1)).strip()
         return ""
-    return value.strip("/").strip()
+    if raw.startswith("/avtor/"):
+        match = re.search(r"/avtor/([^/?#&]+)", raw)
+        if match:
+            return urllib.parse.unquote(match.group(1)).strip()
+        return ""
+    nick = raw.strip("/").strip()
+    if "/" in nick or "\\" in nick:
+        return ""
+    return nick
 
 
 def make_poem_id(href: str) -> str:
@@ -527,8 +565,9 @@ def clean_title(raw: str) -> str:
 def sanitize_filename(title: str) -> str:
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", title)
     name = re.sub(r"\s+", " ", name).strip(" .")
-    # Зарезервированные имена Windows
-    if re.fullmatch(r"(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])", name):
+    # Зарезервированные имена Windows — и с расширением (CON.txt, NUL.log).
+    stem = name.split(".", 1)[0].rstrip(" ")
+    if re.fullmatch(r"(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])", stem):
         name = "_" + name
     if len(name) > MAX_TITLE_LEN:
         name = name[:MAX_TITLE_LEN].rstrip(" .")

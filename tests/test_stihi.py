@@ -84,9 +84,17 @@ class TestParsers(unittest.TestCase):
             ("/nickname/", "nickname"),
             ("https://stihi.ru/avtor/nickname", "nickname"),
             ("https://stihi.ru/avtor/nickname/", "nickname"),
+            ("https://stihi.ru/avtor/%D0%B0%D0%B2%D1%82%D0%BE%D1%80", "автор"),
             ("stihi.ru/avtor/nickname?x=1", "nickname"),
             ("/avtor/%D0%B0%D0%B2%D1%82%D0%BE%D1%80", "автор"),
             ("https://stihi.ru/2026/01/15/1", ""),
+            ("https://example.org/avtor/nickname", ""),
+            ("https://stihi.ru.evil.org/avtor/nickname", ""),
+            ("https://evil.test/?u=https://stihi.ru/avtor/nickname", ""),
+            ("http://www.stihi.ru/avtor/nickname?x=1", "nickname"),
+            ("//stihi.ru/avtor/nickname", "nickname"),
+            ("/avtor/nickname", "nickname"),
+            ("nickname/extra", ""),
             ("", ""),
         ]:
             with self.subTest(value=value):
@@ -100,6 +108,10 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(stihi.clean_title(" Название\u00a0с пробелом "), "Название с пробелом")
         self.assertEqual(stihi.sanitize_filename('a<b>:c/d\\e|f?g*h"'), "a_b__c_d_e_f_g_h_")
         self.assertEqual(stihi.sanitize_filename("CON"), "_CON")
+        self.assertEqual(stihi.sanitize_filename("CON.txt"), "_CON.txt")
+        self.assertEqual(stihi.sanitize_filename("NUL.log"), "_NUL.log")
+        self.assertEqual(stihi.sanitize_filename("com1.tar.gz"), "_com1.tar.gz")
+        self.assertEqual(stihi.sanitize_filename("CONSOLE.txt"), "CONSOLE.txt")
         self.assertEqual(stihi.sanitize_filename("x" * 150), "x" * stihi.MAX_TITLE_LEN)
         self.assertEqual(
             stihi.make_filename("202601151234", "Первый стих"),
@@ -157,6 +169,20 @@ class TestFiles(unittest.TestCase):
         self.assertEqual(stihi.id_from_filename("202601151234.txt"), "202601151234")
         self.assertEqual(stihi.id_from_filename("2026-01-15.txt"), "")
         self.assertEqual(stihi.id_from_filename("Я (202601151234) копия.txt"), "")
+
+    def test_find_existing_ids_uses_filename_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            # Старые файлы без строки «Ссылка:» — ID берётся из имени.
+            (folder / "Старый стих (202601151234).txt").write_text(
+                "без ссылки", encoding="utf-8"
+            )
+            (folder / "202601151235.txt").write_text("без ссылки", encoding="utf-8")
+            (folder / "просто заметка.txt").write_text("без id", encoding="utf-8")
+            self.assertEqual(
+                stihi.find_existing_ids(folder),
+                {"202601151234", "202601151235"},
+            )
 
 
 class Site:
@@ -375,16 +401,39 @@ class TestDownload(NoWaitCase):
                 self.assertEqual(len(site.calls), 2)
                 self.assertFalse((base / "poems nickname").exists())
 
-    def test_html_outside_text_strips_poem_block(self):
+    def test_html_outside_text_strips_poem_block_and_title(self):
         html = (
+            "<title>Captcha</title>"
             '<h1>Заголовок</h1><div class="text">текст стиха'
-            "<div>вложенный кусок</div></div><form>captcha</form>"
+            "<div>вложенный кусок</div></div>"
+            "<p>внешний текст</p><form>captcha</form>"
         )
         outside = stihi.html_outside_text(html)
-        self.assertIn("Заголовок", outside)
+        self.assertNotIn("Captcha", outside)
+        self.assertNotIn("Заголовок", outside)
+        self.assertIn("внешний текст", outside)
         self.assertIn("captcha", outside)
         self.assertNotIn("текст стиха", outside)
         self.assertNotIn("вложенный кусок", outside)
+
+    def test_real_poem_with_captcha_title_is_saved(self):
+        site = Site(
+            profile_page("Автор", LINKS),
+            {
+                "/2026/01/15/111": poem_page(
+                    "Captcha", ["Я смотрю на captcha в окне", "И улыбаюсь весне"]
+                ),
+                "/2026/01/15/222": poem_page("Второй стих", ["Три"]),
+                "/2026/01/15/333": poem_page("Третий стих", ["Четыре"]),
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = stihi.download_poems(
+                "nickname", Path(tmp), fetch_once=site.fetch_once
+            )
+            self.assertEqual(summary.status, "done")
+            self.assertEqual(summary.saved, 3)
+            self.assertEqual(len(site.calls), 4)
 
     def test_poem_mentioning_captcha_is_saved(self):
         site = Site(
@@ -649,8 +698,44 @@ class TestDownload(NoWaitCase):
 
     def test_profile_captcha_raises_site_blocked(self):
         site = Site("<html><body>Подтвердите, что вы не робот</body></html>", {})
-        with self.assertRaises(stihi.SiteBlockedError):
+        with self.assertRaises(stihi.SiteBlockedError) as ctx:
             self.run_download(site, "nickname")
+        self.assertIn("проверку", str(ctx.exception))
+
+    def test_safe_folder_name_keeps_results_inside_base(self):
+        for nick in ("../escape", "..\\..\\escape", "C:\\Windows\\evil", "a/b:c*?"):
+            with self.subTest(nick=nick):
+                name = stihi.safe_folder_name(nick)
+                self.assertTrue(name.startswith("poems "))
+                for bad in '/\\:*?"<>|':
+                    self.assertNotIn(bad, name)
+        self.assertEqual(stihi.safe_folder_name(""), "poems author")
+        site = Site(
+            profile_page("Автор", [("/2026/01/15/111", "Стих")]),
+            {"/2026/01/15/111": poem_page("Стих", ["Раз"])},
+        )
+        summary = self.run_download(site, "../escape")
+        self.assertEqual(summary.status, "done")
+        self.assertEqual(summary.folder.resolve().parent, self.base.resolve())
+
+    def test_errors_file_write_failure_is_reported(self):
+        site = Site(
+            profile_page("Автор", LINKS),
+            {
+                "/2026/01/15/111": poem_page("Первый стих", ["Раз"]),
+                "/2026/01/15/222": "<html><body><h1>Пусто</h1></body></html>",
+                "/2026/01/15/333": poem_page("Третий стих", ["Три"]),
+            },
+        )
+        with mock.patch.object(
+            stihi, "write_errors_file", side_effect=OSError("нет места")
+        ):
+            summary = self.run_download(site, "nickname")
+        self.assertEqual(summary.status, "errors")
+        self.assertIsNone(summary.errors_file)
+        self.assertTrue(summary.auto_save_failed)
+        view = stihi.describe_summary(summary)
+        self.assertIn(stihi.AUTO_FILE_WARNING, "\n".join(view.log_lines))
 
     def test_fetcher_instances_are_independent(self):
         a = stihi.Fetcher()
@@ -717,6 +802,31 @@ class TestFetcher(unittest.TestCase):
             self.assertTrue(fake.killed)
             self.assertFalse(Path(tmp_path).exists())
 
+    def test_429_pauses_and_slowdown(self):
+        calls: list[str] = []
+        notices: list[str] = []
+        sleeps: list[float] = []
+
+        def transport(url: str) -> bytes:
+            calls.append(url)
+            raise stihi.HttpError(429)
+
+        def fake_sleep(self, seconds):
+            sleeps.append(seconds)
+
+        with mock.patch.object(stihi.Fetcher, "sleep", fake_sleep):
+            fetcher = stihi.Fetcher(fetch_once=transport, notify=notices.append)
+            with self.assertRaises(stihi.SiteBlockedError):
+                fetcher.fetch(stihi.BASE_URL + "/2026/01/15/1")
+        self.assertEqual(len(calls), stihi.RETRIES)
+        self.assertEqual(sleeps, [10, 20, 30])
+        self.assertEqual(len(notices), stihi.RETRIES - 1)
+        self.assertEqual(fetcher.blocked_streak, 1)
+        self.assertAlmostEqual(fetcher.delay_multiplier, 1.5 ** 3)
+        for _ in range(10):
+            fetcher.slow_down()
+        self.assertEqual(fetcher.delay_multiplier, 4.0)
+
     def test_non_block_http_error_retries_then_raises(self):
         sleep_patcher = mock.patch.object(stihi.Fetcher, "sleep", return_value=None)
         sleep_patcher.start()
@@ -733,6 +843,69 @@ class TestFetcher(unittest.TestCase):
         self.assertNotIsInstance(ctx.exception, stihi.SiteBlockedError)
         self.assertEqual(len(calls), stihi.RETRIES)
         self.assertEqual(fetcher.blocked_streak, 0)
+
+
+class TestPagination(unittest.TestCase):
+    def test_pagination_50_50_3(self):
+        def entries(start: int, count: int):
+            return [
+                (f"/2026/01/15/{n}", f"Стих {n}") for n in range(start, start + count)
+            ]
+
+        base = "https://stihi.ru/avtor/nickname"
+        pages = {
+            base: profile_page("Автор", entries(1, 50)),
+            base + "&s=50": profile_page("Автор", entries(51, 50)),
+            base + "&s=100": profile_page("Автор", entries(101, 3)),
+        }
+        calls: list[str] = []
+
+        def transport(url: str) -> bytes:
+            calls.append(url)
+            return pages[url].encode("windows-1251")
+
+        author, poems = stihi.load_poem_list(
+            "nickname", stihi.Fetcher(fetch_once=transport)
+        )
+        self.assertEqual(author, "Автор")
+        self.assertEqual(len(poems), 103)
+        self.assertEqual(len({href for href, _ in poems}), 103)
+        self.assertEqual(calls, [base, base + "&s=50", base + "&s=100"])
+
+    def test_duplicate_links_are_deduplicated(self):
+        first = [
+            (f"/2026/01/15/{n}", f"Стих {n}") for n in range(1, 51)
+        ]
+        base = "https://stihi.ru/avtor/nickname"
+        pages = {
+            base: profile_page("Автор", first),
+            base + "&s=50": profile_page("Автор", first),
+        }
+        calls: list[str] = []
+
+        def transport(url: str) -> bytes:
+            calls.append(url)
+            return pages[url].encode("windows-1251")
+
+        _, poems = stihi.load_poem_list(
+            "nickname", stihi.Fetcher(fetch_once=transport)
+        )
+        self.assertEqual(len(poems), 50)
+        self.assertEqual(calls, [base, base + "&s=50"])
+
+        dup_page = profile_page(
+            "Автор",
+            [
+                ("/2026/01/15/1", "Стих 1"),
+                ("/2026/01/15/2", "Стих 2"),
+                ("/2026/01/15/1", "Стих 1"),
+            ],
+        )
+        _, poems_one = stihi.load_poem_list(
+            "nickname",
+            stihi.Fetcher(fetch_once=lambda url: dup_page.encode("windows-1251")),
+        )
+        self.assertEqual(len(poems_one), 2)
 
 
 class TestHelpers(unittest.TestCase):
@@ -787,6 +960,37 @@ class TestHelpersMore(unittest.TestCase):
             stihi.write_errors_file(target, "новый")
             self.assertEqual(target.read_text(encoding="utf-8"), "новый")
             self.assertEqual(list(Path(tmp).glob("*.part")), [])
+
+    def test_save_errors_dialog_uses_full_missing_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            app = object.__new__(stihi.StihiApp)
+            app.root = None
+            app.author = "Автор Тест"
+            app.folder = base / "poems nickname"
+            app.base_dir = base
+            app.errors = [
+                ("Упавший стих", "https://stihi.ru/2026/01/15/111", "обрыв")
+            ]
+            app.missing = [
+                ("Упавший стих", "https://stihi.ru/2026/01/15/111", "обрыв"),
+                ("Остаток", "https://stihi.ru/2026/01/15/222", "загрузка остановлена"),
+            ]
+            logs: list[str] = []
+            statuses: list[tuple[str, str]] = []
+            app._append_log = logs.append
+            app._set_status = lambda text, kind="normal": statuses.append((text, kind))
+            target = base / "мой список.txt"
+            with mock.patch.object(
+                stihi.filedialog, "asksaveasfilename", return_value=str(target)
+            ):
+                stihi.StihiApp.save_errors_dialog(app)
+            text = target.read_text(encoding="utf-8")
+            self.assertIn("Упавший стих", text)
+            self.assertIn("Остаток", text)
+            self.assertIn("загрузка остановлена", text)
+            self.assertTrue(logs)
+            self.assertTrue(statuses)
 
     def test_describe_summary_done(self):
         summary = stihi.DownloadSummary(
@@ -907,6 +1111,11 @@ class TestMain(unittest.TestCase):
     def test_console_flag_uses_console_entry(self):
         with mock.patch.object(stihi, "console_entry", return_value=7) as entry:
             self.assertEqual(stihi.main(["--console"]), 7)
+        entry.assert_called_once_with()
+
+    def test_cli_alias_uses_console_entry(self):
+        with mock.patch.object(stihi, "console_entry", return_value=7) as entry:
+            self.assertEqual(stihi.main(["--cli"]), 7)
         entry.assert_called_once_with()
 
     def test_default_uses_gui(self):
