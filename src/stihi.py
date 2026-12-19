@@ -302,11 +302,69 @@ BLOCK_TEXT_MARKERS = (
     "доступ ограничен",
     "слишком много запросов",
     "введите код с картинки",
+    "введите символы с картинки",
+    "вы не робот",
 )
 
 BLOCKED_MESSAGE_TEXT = (
     "сайт показал проверку или ограничил доступ — подождите и запустите снова"
 )
+
+
+class _OutsideTextExtractor(HTMLParser):
+    """HTML страницы без содержимого блоков div.text (там текст стиха)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.depth = 0
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        raw = self.get_starttag_text() or ""
+        if tag == "div":
+            if self.depth > 0:
+                self.depth += 1
+            else:
+                data = dict(attrs)
+                classes = (data.get("class") or "").split()
+                if "text" in classes:
+                    self.depth = 1
+        if self.depth == 0:
+            self.parts.append(raw)
+
+    def handle_startendtag(self, tag: str, attrs) -> None:
+        if self.depth == 0:
+            self.parts.append(self.get_starttag_text() or f"<{tag}/>")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "div" and self.depth > 0:
+            self.depth -= 1
+            return
+        if self.depth == 0:
+            self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data: str) -> None:
+        if self.depth == 0:
+            self.parts.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        if self.depth == 0:
+            self.parts.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        if self.depth == 0:
+            self.parts.append(f"&#{name};")
+
+
+def html_outside_text(html: str) -> str:
+    """Разметка страницы без текста стиха — для поиска признаков блокировки."""
+    parser = _OutsideTextExtractor()
+    try:
+        parser.feed(html)
+        parser.close()
+    except Exception:  # noqa: BLE001
+        return html
+    return "".join(parser.parts)
 
 
 def check_not_blocked_page(html: str) -> None:
@@ -320,6 +378,11 @@ def check_not_blocked_text(title: str, text: str) -> None:
     """Проверяет сам заголовок и текст стиха на фразы блок-страницы."""
     combined = f"{title}\n{text}".lower()
     if any(marker in combined for marker in BLOCK_TEXT_MARKERS):
+        raise SiteBlockedError(BLOCKED_MESSAGE_TEXT)
+    # Совсем короткий «стих» из одного слова captcha/капча — это заглушка
+    # проверки, а не стихотворение.
+    only = re.sub(r"[\W_]+", "", text.lower())
+    if only in ("captcha", "капча"):
         raise SiteBlockedError(BLOCKED_MESSAGE_TEXT)
 
 
@@ -627,8 +690,9 @@ class DownloadSummary:
     existing_before: int = 0
     errors: list[tuple[str, str, str]] = field(default_factory=list)
     message: str = ""
+    missing: list[tuple[str, str, str]] = field(default_factory=list)
     errors_file: Path | None = None  # куда записан автосписок нескачанных
-    auto_save_failed: bool = False  # не удалось записать автосписок
+    auto_save_failed: bool = False  # не удалось записать/удалить автосписок
 
 
 BLOCKED_MESSAGE = (
@@ -644,6 +708,10 @@ NETWORK_MESSAGE = (
 CANCELLED_MESSAGE = (
     "Загрузка остановлена. Уже скачанное осталось на месте; при следующем "
     "запуске недостающее докачается."
+)
+AUTO_FILE_WARNING = (
+    "Не удалось обновить файл нескачанных рядом с папкой "
+    "(возможно, он открыт в другой программе)."
 )
 
 
@@ -665,7 +733,7 @@ def describe_summary(summary: DownloadSummary) -> ResultView:
     if summary.errors_file is not None:
         file_lines.append(f"Список нескачанных сохранён: {summary.errors_file}")
     if summary.auto_save_failed:
-        file_lines.append("Не удалось сохранить список нескачанных рядом с папкой.")
+        file_lines.append(AUTO_FILE_WARNING)
 
     if summary.status == "empty":
         return ResultView(summary.message, "error", [summary.message])
@@ -695,7 +763,7 @@ def describe_summary(summary: DownloadSummary) -> ResultView:
     return ResultView(
         f"Готово: {saved_skipped}.",
         "ok",
-        ["", f"Готово: {saved_skipped}."],
+        ["", f"Готово: {saved_skipped}.", *file_lines],
     )
 
 
@@ -795,6 +863,9 @@ def download_poems(
                 if not text.strip():
                     check_not_blocked_page(html)
                     raise RuntimeError("не найден текст стихотворения")
+                # Сначала признаки проверки в разметке вне самого стиха,
+                # затем — в заголовке и тексте (блок-страница в div.text).
+                check_not_blocked_page(html_outside_text(html))
                 check_not_blocked_text(title or clean_title(list_title), text)
                 save_poem(folder, pid, title, text, url)
                 existing.add(pid)
@@ -846,8 +917,10 @@ def download_poems(
     elif status == "errors":
         missing = list(summary.errors)
 
+    summary.missing = missing
     if status == "done" and not summary.errors:
-        save_errors_list(folder, summary.author, [])
+        if not remove_errors_list(folder):
+            summary.auto_save_failed = True
     elif missing:
         saved_to = save_errors_list(folder, summary.author, missing)
         summary.errors_file = saved_to
@@ -925,7 +998,7 @@ def console_main() -> int:
         if summary.errors_file is not None:
             print(f"Список нескачанных сохранён: {summary.errors_file}")
         if summary.auto_save_failed:
-            print("Не удалось сохранить список нескачанных рядом с папкой.")
+            print(AUTO_FILE_WARNING)
         return 130
     if summary.status in ("done", "errors"):
         print(
@@ -944,7 +1017,7 @@ def console_main() -> int:
     if summary.errors_file is not None:
         print(f"Список нескачанных сохранён: {summary.errors_file}")
     if summary.auto_save_failed:
-        print("Не удалось сохранить список нескачанных рядом с папкой.")
+        print(AUTO_FILE_WARNING)
     if summary.status == "done":
         return 0
     if summary.status == "errors":
@@ -1024,6 +1097,22 @@ def write_errors_file(path: Path, text: str) -> None:
                 pass
 
 
+def errors_list_path(folder: Path) -> Path:
+    folder = Path(folder)
+    return folder.parent / f"{folder.name} — не скачанные.txt"
+
+
+def remove_errors_list(folder: Path) -> bool:
+    """Убирает старый автосписок; True — файла нет или он удалён."""
+    try:
+        errors_list_path(folder).unlink()
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 def save_errors_list(
     folder: Path, author: str, errors: list[tuple[str, str, str]]
 ) -> Path | None:
@@ -1033,12 +1122,9 @@ def save_errors_list(
     Возвращает путь к файлу или None.
     """
     folder = Path(folder)
-    target = folder.parent / f"{folder.name} — не скачанные.txt"
+    target = errors_list_path(folder)
     if not errors:
-        try:
-            target.unlink()
-        except OSError:
-            pass
+        remove_errors_list(folder)
         return None
     try:
         write_errors_file(target, format_errors_text(folder, author, errors))
@@ -1076,6 +1162,7 @@ class StihiApp:
         self.folder: Path | None = None
         self.author = ""
         self.errors: list[tuple[str, str, str]] = []
+        self.missing: list[tuple[str, str, str]] = []
         self.summary: DownloadSummary | None = None
         self.saved = 0
         self.skipped = 0
@@ -1267,7 +1354,8 @@ class StihiApp:
         self.open_btn.configure(state="normal" if enabled else "disabled")
 
     def _refresh_errors_button(self) -> None:
-        self.errors_btn.configure(state="normal" if self.errors else "disabled")
+        enabled = bool(self.missing or self.errors)
+        self.errors_btn.configure(state="normal" if enabled else "disabled")
 
     def _enable_controls(self) -> None:
         self.nick_entry.configure(state="normal")
@@ -1362,6 +1450,7 @@ class StihiApp:
         self.folder = None
         self.author = ""
         self.errors = []
+        self.missing = []
         self.summary = None
         self.saved = 0
         self.skipped = 0
@@ -1496,6 +1585,7 @@ class StihiApp:
         self.worker = None
         self.summary = summary
         self.errors = list(summary.errors)
+        self.missing = list(summary.missing)
         self.error_count = len(self.errors)
         if summary.author:
             self.author = summary.author
@@ -1543,7 +1633,8 @@ class StihiApp:
         self._refresh_errors_button()
 
     def save_errors_dialog(self) -> None:
-        if not self.errors:
+        entries = self.missing or self.errors
+        if not entries:
             return
         initial_dir = (
             self.folder.parent if self.folder is not None else self.base_dir
@@ -1561,7 +1652,7 @@ class StihiApp:
         if not chosen:
             return
         folder_for_text = self.folder if self.folder is not None else self.base_dir
-        text = format_errors_text(folder_for_text, self.author, self.errors)
+        text = format_errors_text(folder_for_text, self.author, entries)
         try:
             write_errors_file(Path(chosen), text)
         except OSError as exc:

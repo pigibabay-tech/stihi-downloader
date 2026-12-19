@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import contextlib
 import io
-import os
 import sys
 import tempfile
 import threading
@@ -335,6 +334,58 @@ class TestDownload(NoWaitCase):
         self.assertFalse(folder.exists())
         self.assertEqual(len(summary.errors), 1)
 
+    def test_block_page_variants_inside_and_outside_text(self):
+        variants = {
+            "bare-captcha-in-text": (
+                "<html><body><h1>Проверка</h1>"
+                '<div class="text">captcha</div></body></html>'
+            ),
+            "marker-in-form-outside-text": (
+                '<html><body><form action="/captcha">'
+                "<h1>Проверка</h1>"
+                '<div class="text">Введите пароль</div>'
+                "</form></body></html>"
+            ),
+            "picture-code-phrase": (
+                "<html><body><h1>Проверка</h1>"
+                '<div class="text">Введите символы с картинки</div>'
+                "</body></html>"
+            ),
+        }
+        for name, page in variants.items():
+            with self.subTest(name=name):
+                base = Path(self._tmp.name) / name
+                base.mkdir()
+                site = Site(
+                    profile_page("Автор", LINKS),
+                    {
+                        "/2026/01/15/111": page,
+                        "/2026/01/15/222": poem_page("Второй стих", ["Три"]),
+                        "/2026/01/15/333": poem_page("Третий стих", ["Четыре"]),
+                    },
+                )
+                summary = stihi.download_poems(
+                    "nickname",
+                    base,
+                    fetch_once=site.fetch_once,
+                    on_event=self.on_event,
+                )
+                self.assertEqual(summary.status, "blocked")
+                self.assertEqual(summary.saved, 0)
+                self.assertEqual(len(site.calls), 2)
+                self.assertFalse((base / "poems nickname").exists())
+
+    def test_html_outside_text_strips_poem_block(self):
+        html = (
+            '<h1>Заголовок</h1><div class="text">текст стиха'
+            "<div>вложенный кусок</div></div><form>captcha</form>"
+        )
+        outside = stihi.html_outside_text(html)
+        self.assertIn("Заголовок", outside)
+        self.assertIn("captcha", outside)
+        self.assertNotIn("текст стиха", outside)
+        self.assertNotIn("вложенный кусок", outside)
+
     def test_poem_mentioning_captcha_is_saved(self):
         site = Site(
             profile_page("Автор", [LINKS[0]]),
@@ -448,6 +499,9 @@ class TestDownload(NoWaitCase):
         self.assertIn("не найден текст", text)
         self.assertEqual(text.count("загрузка остановлена"), 2)
         self.assertEqual(len(site.calls), 2)
+        # Для ручного сохранения списка тоже хранится полный остаток.
+        self.assertEqual(len(summary.missing), 3)
+        self.assertIn("загрузка остановлена", summary.missing[1][2])
 
     def test_cancel_during_profile_fetch_raises_without_creating_files(self):
         stop = threading.Event()
@@ -506,6 +560,10 @@ class TestDownload(NoWaitCase):
         self.assertEqual(
             len(site.calls), 1 + 3 * stihi.RETRIES
         )
+        self.assertEqual(len(summary.missing), 5)
+        self.assertIsNotNone(summary.errors_file)
+        text = summary.errors_file.read_text(encoding="utf-8")
+        self.assertEqual(text.count("загрузка остановлена"), 2)
 
     def test_cancel_after_first_poem(self):
         stop = threading.Event()
@@ -548,12 +606,33 @@ class TestDownload(NoWaitCase):
             )
         self.assertEqual(site.calls, [])
 
-    def test_empty_profile(self):
+    def test_empty_profile_keeps_old_errors_file(self):
+        old_file = stihi.save_errors_list(
+            self.base / "poems nickname",
+            "Автор",
+            [("Старый стих", "https://stihi.ru/2026/01/15/999", "обрыв")],
+        )
+        self.assertTrue(old_file.is_file())
         site = Site("<html><body><h1>Автор</h1></body></html>", {})
         summary = self.run_download(site, "nickname")
         self.assertEqual(summary.status, "empty")
         self.assertTrue(summary.message)
         self.assertEqual(summary.saved, 0)
+        self.assertIsNone(summary.errors_file)
+        self.assertTrue(old_file.exists())
+        self.assertIn("Старый стих", old_file.read_text(encoding="utf-8"))
+
+    def test_failed_stale_errors_file_removal_is_reported(self):
+        site = Site(
+            profile_page("Автор", LINKS[:1]),
+            {"/2026/01/15/111": poem_page("Первый стих", ["Раз"])},
+        )
+        with mock.patch.object(stihi, "remove_errors_list", return_value=False):
+            summary = self.run_download(site, "nickname")
+        self.assertEqual(summary.status, "done")
+        self.assertTrue(summary.auto_save_failed)
+        view = stihi.describe_summary(summary)
+        self.assertIn(stihi.AUTO_FILE_WARNING, "\n".join(view.log_lines))
 
     def test_state_does_not_leak_between_runs(self):
         site = Site(
@@ -737,7 +816,7 @@ class TestHelpersMore(unittest.TestCase):
         log = "\n".join(view.log_lines)
         self.assertIn("Часть стихов не скачалась.", log)
         self.assertIn(str(err_file), log)
-        self.assertIn("Не удалось сохранить список нескачанных", log)
+        self.assertIn(stihi.AUTO_FILE_WARNING, log)
 
     def test_describe_summary_blocked_and_network(self):
         for status, message in (
@@ -757,7 +836,39 @@ class TestHelpersMore(unittest.TestCase):
                 log = "\n".join(view.log_lines)
                 self.assertIn("Остановлено:", log)
                 self.assertIn(message, log)
-                self.assertIn("Не удалось сохранить список нескачанных", log)
+                self.assertIn(stihi.AUTO_FILE_WARNING, log)
+
+    def test_reset_folder_returns_to_program_dir(self):
+        app = object.__new__(stihi.StihiApp)
+        app.running = False
+        app.base_dir = Path("C:/some/other")
+
+        class FakeVar:
+            def __init__(self):
+                self.value = ""
+
+            def set(self, value):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+        app.folder_var = FakeVar()
+        saved: list[int] = []
+        app._save_settings = lambda: saved.append(1)
+        program_dir = Path("C:/Program Files/Stihi")
+        with mock.patch.object(stihi, "script_dir", return_value=program_dir):
+            stihi.StihiApp.reset_folder(app)
+        self.assertEqual(app.base_dir, program_dir)
+        self.assertEqual(app.folder_var.get(), str(program_dir))
+        self.assertEqual(saved, [1])
+        # Во время загрузки кнопка ничего не меняет.
+        app.running = True
+        app.base_dir = Path("C:/some/other")
+        with mock.patch.object(stihi, "script_dir", return_value=program_dir):
+            stihi.StihiApp.reset_folder(app)
+        self.assertEqual(app.base_dir, Path("C:/some/other"))
+        self.assertEqual(saved, [1])
 
     def test_describe_summary_cancelled_and_empty(self):
         summary = stihi.DownloadSummary(
