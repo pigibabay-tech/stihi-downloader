@@ -921,6 +921,25 @@ class TestPagination(unittest.TestCase):
         self.assertEqual(len({href for href, _ in poems}), 103)
         self.assertEqual(calls, [base, base + "&s=50", base + "&s=100"])
 
+    def test_block_page_on_second_profile_page_raises_site_blocked(self):
+        first = [(f"/2026/01/15/{n}", f"Стих {n}") for n in range(1, 51)]
+        base = "https://stihi.ru/avtor/nickname"
+        pages = {
+            base: profile_page("Автор", first),
+            base + "&s=50": "<html><body>Капча</body></html>",
+        }
+        calls: list[str] = []
+
+        def transport(url: str) -> bytes:
+            calls.append(url)
+            return pages[url].encode("windows-1251")
+
+        with self.assertRaises(stihi.SiteBlockedError):
+            stihi.load_poem_list(
+                "nickname", stihi.Fetcher(fetch_once=transport)
+            )
+        self.assertEqual(calls, [base, base + "&s=50"])
+
     def test_duplicate_links_are_deduplicated(self):
         first = [
             (f"/2026/01/15/{n}", f"Стих {n}") for n in range(1, 51)
