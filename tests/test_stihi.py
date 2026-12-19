@@ -173,6 +173,14 @@ class TestFiles(unittest.TestCase):
         self.assertEqual(stihi.id_from_filename("2026-01-15.txt"), "")
         self.assertEqual(stihi.id_from_filename("Я (202601151234) копия.txt"), "")
 
+    def test_empty_txt_with_id_name_is_not_counted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "empty_id (2026011566).txt").write_bytes(b"")
+            (folder / "2026011567.txt").write_bytes(b"")
+            (folder / "пустой_файл.txt").write_bytes(b"")
+            self.assertEqual(stihi.find_existing_ids(folder), set())
+
     def test_find_existing_ids_uses_filename_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -591,6 +599,29 @@ class TestDownload(NoWaitCase):
         notices = [p for e, p in self.events if e == "notice"]
         self.assertEqual(len(notices), stihi.RETRIES - 1)
 
+    def test_http_403_and_503_stop_after_retries(self):
+        for code in (403, 503):
+            with self.subTest(code=code):
+                self.events.clear()
+                base = Path(self._tmp.name) / f"http{code}"
+                base.mkdir()
+                site = Site(
+                    profile_page("Автор", LINKS),
+                    {
+                        "/2026/01/15/111": stihi.HttpError(code),
+                        "/2026/01/15/222": poem_page("Второй стих", ["Три"]),
+                        "/2026/01/15/333": poem_page("Третий стих", ["Четыре"]),
+                    },
+                )
+                summary = stihi.download_poems(
+                    "nickname", base, fetch_once=site.fetch_once, on_event=self.on_event
+                )
+                self.assertEqual(summary.status, "blocked")
+                self.assertEqual(len(site.calls), 1 + stihi.RETRIES)
+                self.assertEqual(summary.saved, 0)
+                notices = [p for e, p in self.events if e == "notice"]
+                self.assertEqual(len(notices), stihi.RETRIES - 1)
+
     def test_network_errors_stop_after_three_poems(self):
         links = LINKS + [
             ("/2026/01/15/444", "Четвёртый стих"),
@@ -616,6 +647,28 @@ class TestDownload(NoWaitCase):
         self.assertIsNotNone(summary.errors_file)
         text = summary.errors_file.read_text(encoding="utf-8")
         self.assertEqual(text.count("загрузка остановлена"), 2)
+
+    def test_network_streak_resets_after_success(self):
+        links = LINKS + [
+            ("/2026/01/15/444", "Четвёртый стих"),
+            ("/2026/01/15/555", "Пятый стих"),
+        ]
+        site = Site(
+            profile_page("Автор", links),
+            {
+                "/2026/01/15/111": ConnectionError("обрыв"),
+                "/2026/01/15/222": ConnectionError("обрыв"),
+                "/2026/01/15/333": poem_page("Третий стих", ["Три"]),
+                "/2026/01/15/444": ConnectionError("обрыв"),
+                "/2026/01/15/555": ConnectionError("обрыв"),
+            },
+        )
+        summary = self.run_download(site, "nickname")
+        # Серия 2+успех+2 не останавливает загрузку: ошибки, а не network.
+        self.assertEqual(summary.status, "errors")
+        self.assertEqual(summary.saved, 1)
+        self.assertEqual(len(summary.errors), 4)
+        self.assertEqual(len(site.calls), 1 + 4 * stihi.RETRIES + 1)
 
     def test_cancel_after_first_poem(self):
         stop = threading.Event()
@@ -995,6 +1048,9 @@ class TestHelpers(unittest.TestCase):
             self.assertEqual(path, base / "poems nickname — не скачанные.txt")
             self.assertTrue(path.is_file())
             self.assertIn("обрыв связи", path.read_text(encoding="utf-8"))
+            raw = path.read_bytes()
+            self.assertIn(b"\r\n", raw)
+            self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
             # Успешная загрузка без ошибок убирает старый файл.
             self.assertIsNone(stihi.save_errors_list(folder, "Автор Тест", []))
             self.assertFalse(path.exists())
