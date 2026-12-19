@@ -11,4 +11,9 @@ if errorlevel 1 (
     exit /b 1
 )
 
+where pythonw >nul 2>nul
+if not errorlevel 1 (
+    start "" pythonw "%~dp0stihi.py"
+    exit /b 0
+)
 python "%~dp0stihi.py"
