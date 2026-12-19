@@ -34,7 +34,7 @@ except Exception:  # noqa: BLE001 — консольный режим работ
     messagebox = None
     ScrolledText = None
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 BASE_URL = "https://stihi.ru"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -140,6 +140,9 @@ def _fetch_curl(url: str, stop_event=None) -> bytes:
             text=True,
             encoding="utf-8",
             errors="replace",
+            # В оконной программе консольный curl без этого флага Windows
+            # запускает в новом консольном окне — оно мелькает на каждом стихе.
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         deadline = time.monotonic() + TIMEOUT + 15
         while proc.poll() is None:

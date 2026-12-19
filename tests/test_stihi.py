@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import subprocess
 import sys
 import tempfile
 import threading
@@ -844,12 +845,15 @@ class TestFetcher(unittest.TestCase):
             fake = FakeProc()
             with mock.patch.object(stihi, "_cookie_file", str(Path(tmp) / "cookies.txt")), \
                  mock.patch.object(stihi.tempfile, "mkstemp", return_value=(fd, tmp_path)), \
-                 mock.patch.object(stihi.subprocess, "Popen", return_value=fake), \
+                 mock.patch.object(stihi.subprocess, "Popen", return_value=fake) as popen, \
                  mock.patch.object(stihi.time, "sleep", side_effect=KeyboardInterrupt):
                 with self.assertRaises(KeyboardInterrupt):
                     stihi._fetch_curl(stihi.BASE_URL + "/2026/01/15/1")
             self.assertTrue(fake.killed)
             self.assertFalse(Path(tmp_path).exists())
+            if sys.platform == "win32":
+                flags = popen.call_args.kwargs.get("creationflags", 0)
+                self.assertTrue(flags & subprocess.CREATE_NO_WINDOW)
 
     def test_429_pauses_and_slowdown(self):
         calls: list[str] = []
@@ -1162,7 +1166,7 @@ class TestMain(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             self.assertEqual(stihi.main(["--version"]), 0)
-        self.assertIn("1.1.0", buf.getvalue())
+        self.assertIn("1.1.1", buf.getvalue())
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
