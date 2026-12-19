@@ -398,6 +398,18 @@ def check_not_blocked_text(title: str, text: str) -> None:
         raise SiteBlockedError(BLOCKED_MESSAGE_TEXT)
 
 
+def check_not_blocked_full_page(html: str) -> None:
+    """Полная проверка страницы, где нет текста стиха/списка (пустой профиль
+    или пустой div.text): все фразы блок-страниц и голая «капча»."""
+    low = html.lower()
+    if any(marker in low for marker in CAPTCHA_MARKERS):
+        raise SiteBlockedError(BLOCKED_MESSAGE_TEXT)
+    if any(marker in low for marker in BLOCK_TEXT_MARKERS):
+        raise SiteBlockedError(BLOCKED_MESSAGE_TEXT)
+    if "капча" in low:
+        raise SiteBlockedError(BLOCKED_MESSAGE_TEXT)
+
+
 # --------------------------------------------------------------------------
 # Разбор страниц
 # --------------------------------------------------------------------------
@@ -525,8 +537,11 @@ def parse_author_input(value: str) -> str:
             candidate = "https:" + raw
         else:
             candidate = "https://" + raw
-        parsed = urllib.parse.urlsplit(candidate)
-        host = (parsed.hostname or "").lower()
+        try:
+            parsed = urllib.parse.urlsplit(candidate)
+            host = (parsed.hostname or "").lower()
+        except ValueError:
+            return ""
         if host not in ("stihi.ru", "www.stihi.ru"):
             return ""
         match = re.search(r"/avtor/([^/?#&]+)", parsed.path)
@@ -677,7 +692,7 @@ def load_poem_list(nick: str, fetcher: Fetcher) -> tuple[str, list[tuple[str, st
     page = ProfileParser()
     page.feed(first_html)
     if not page.poems:
-        check_not_blocked_page(first_html)
+        check_not_blocked_full_page(first_html)
     author = page.author or nick
     poems: list[tuple[str, str]] = []
     seen: set[str] = set()
@@ -702,7 +717,7 @@ def load_poem_list(nick: str, fetcher: Fetcher) -> tuple[str, list[tuple[str, st
         page.feed(html)
         entries = page.poems
         if not entries:
-            check_not_blocked_page(html)
+            check_not_blocked_full_page(html)
             break
         if add(entries) == 0:
             break
@@ -900,7 +915,7 @@ def download_poems(
                 title = clean_title(page.title) or clean_title(list_title)
                 text = page.text
                 if not text.strip():
-                    check_not_blocked_page(html)
+                    check_not_blocked_full_page(html)
                     raise RuntimeError("не найден текст стихотворения")
                 # Сначала признаки проверки в разметке вне самого стиха,
                 # затем — в заголовке и тексте (блок-страница в div.text).

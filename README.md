@@ -131,7 +131,7 @@ Windows (CRLF) — файлы открываются обычным Блокно
 SHA-256 для `Stihi_Parser.exe` версии 1.1.0:
 
 ```
-e546e0d4b339b8a1ecdaee7fc7c3fd34f52f28147312d06d64b765b31215f018
+b688c7916d7acb38bc562f25fa281c41e8e08a438ca9c7598e8343891c59b8eb
 ```
 
 ## Лицензия

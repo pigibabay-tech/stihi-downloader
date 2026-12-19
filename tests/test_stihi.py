@@ -91,6 +91,8 @@ class TestParsers(unittest.TestCase):
             ("https://example.org/avtor/nickname", ""),
             ("https://stihi.ru.evil.org/avtor/nickname", ""),
             ("https://evil.test/?u=https://stihi.ru/avtor/nickname", ""),
+            ("http://[::1/avtor/nickname", ""),
+            ("http://]/avtor/x", ""),
             ("http://www.stihi.ru/avtor/nickname?x=1", "nickname"),
             ("//stihi.ru/avtor/nickname", "nickname"),
             ("/avtor/nickname", "nickname"),
@@ -702,6 +704,53 @@ class TestDownload(NoWaitCase):
             self.run_download(site, "nickname")
         self.assertIn("проверку", str(ctx.exception))
 
+    def test_empty_text_block_page_variants(self):
+        variants = {
+            "vy-ne-robot-h1": "<html><body><h1>Вы не робот</h1>"
+            '<div class="text"></div></body></html>',
+            "code-from-picture-h1": "<html><body><h1>Введите код с картинки</h1>"
+            '<div class="text"></div></body></html>',
+            "bare-kapcha-body": "<html><body>Капча</body></html>",
+            "symbols-from-picture-body": (
+                "<html><body>Введите символы с картинки</body></html>"
+            ),
+        }
+        for name, page in variants.items():
+            with self.subTest(name=name):
+                base = Path(self._tmp.name) / name
+                base.mkdir()
+                site = Site(
+                    profile_page("Автор", LINKS),
+                    {
+                        "/2026/01/15/111": page,
+                        "/2026/01/15/222": poem_page("Второй стих", ["Три"]),
+                        "/2026/01/15/333": poem_page("Третий стих", ["Четыре"]),
+                    },
+                )
+                summary = stihi.download_poems(
+                    "nickname",
+                    base,
+                    fetch_once=site.fetch_once,
+                    on_event=self.on_event,
+                )
+                self.assertEqual(summary.status, "blocked")
+                self.assertEqual(summary.saved, 0)
+                self.assertEqual(len(site.calls), 2)
+                self.assertFalse((base / "poems nickname").exists())
+
+    def test_profile_block_page_variants_raise_site_blocked(self):
+        pages = [
+            "<html><body><h1>Вы не робот</h1></body></html>",
+            "<html><body>Введите код с картинки</body></html>",
+            "<html><body>Капча</body></html>",
+        ]
+        for index, page in enumerate(pages):
+            with self.subTest(index=index):
+                site = Site(page, {})
+                with self.assertRaises(stihi.SiteBlockedError):
+                    self.run_download(site, "nickname")
+                self.assertEqual(len(site.calls), 1)
+
     def test_safe_folder_name_keeps_results_inside_base(self):
         for nick in ("../escape", "..\\..\\escape", "C:\\Windows\\evil", "a/b:c*?"):
             with self.subTest(nick=nick):
@@ -1107,6 +1156,16 @@ class TestMain(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             self.assertEqual(stihi.main(["--bogus"]), 2)
         self.assertIn("Неизвестный", buf.getvalue())
+
+    def test_console_invalid_input_reports_error_without_request(self):
+        buf = io.StringIO()
+        with mock.patch.object(
+            stihi, "input", lambda prompt="": "http://[::1/avtor/nickname"
+        ), mock.patch.object(stihi, "download_poems") as download, \
+                contextlib.redirect_stdout(buf):
+            self.assertEqual(stihi.console_main(), 1)
+        self.assertIn("Не получилось понять", buf.getvalue())
+        download.assert_not_called()
 
     def test_console_flag_uses_console_entry(self):
         with mock.patch.object(stihi, "console_entry", return_value=7) as entry:
